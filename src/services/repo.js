@@ -1,0 +1,122 @@
+// Storage abstraction.
+//
+// M1 ships an in-memory implementation so the server is runnable with zero
+// infrastructure. The Prisma implementation lands in M4 behind the same
+// interface, so no route or service code changes when we swap it.
+
+import { randomUUID } from 'crypto';
+
+const players = new Map();
+const cars = new Map();
+const races = [];
+const byUsername = new Map();
+
+const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
+
+export const repo = {
+  async createPlayer(data) {
+    const p = {
+      id: randomUUID(),
+      username: data.username,
+      passwordHash: data.passwordHash,
+      cash: data.cash,
+      neighborhood: 'HARBOUR',
+      streetCredit: 0,
+      rank: 'Noob',
+      totalRaces: 0,
+      wins: 0,
+      activeCarId: null,
+      createdAt: new Date().toISOString(),
+    };
+    players.set(p.id, p);
+    byUsername.set(p.username.toLowerCase(), p.id);
+    return clone(p);
+  },
+
+  async findPlayerByUsername(username) {
+    const id = byUsername.get(String(username).toLowerCase());
+    return id ? clone(players.get(id)) : null;
+  },
+
+  async findPlayer(id) {
+    return clone(players.get(id) ?? null);
+  },
+
+  async updatePlayer(id, patch) {
+    const p = players.get(id);
+    if (!p) return null;
+    Object.assign(p, patch);
+    return clone(p);
+  },
+
+  async createCar(car) {
+    const c = { ...car, id: randomUUID(), createdAt: new Date().toISOString() };
+    cars.set(c.id, c);
+    return clone(c);
+  },
+
+  async findCar(id) {
+    return clone(cars.get(id) ?? null);
+  },
+
+  async updateCar(id, patch) {
+    const c = cars.get(id);
+    if (!c) return null;
+    Object.assign(c, patch);
+    return clone(c);
+  },
+
+  async deleteCar(id) {
+    return cars.delete(id);
+  },
+
+  async garageOf(ownerId) {
+    return [...cars.values()].filter((c) => c.ownerId === ownerId).map(clone);
+  },
+
+  async countCars(ownerId) {
+    let n = 0;
+    for (const c of cars.values()) if (c.ownerId === ownerId) n++;
+    return n;
+  },
+
+  async recordRace(race) {
+    const r = { ...race, id: randomUUID(), createdAt: new Date().toISOString() };
+    races.push(r);
+    return clone(r);
+  },
+
+  async racesOf(playerId, limit = 20) {
+    return races
+      .filter((r) => r.player1Id === playerId || r.player2Id === playerId)
+      .slice(-limit)
+      .reverse()
+      .map(clone);
+  },
+
+  async leaderboard(carClass, limit = 25) {
+    const rows = [];
+    for (const c of cars.values()) {
+      if (c.bestEt == null) continue;
+      const owner = players.get(c.ownerId);
+      if (!owner) continue;
+      rows.push({
+        playerId: owner.id,
+        username: owner.username,
+        carId: c.id,
+        carClass: c.carClass,
+        bestEt: c.bestEt,
+        bestTs: c.bestTs,
+      });
+    }
+    return rows
+      .filter((r) => !carClass || r.carClass === carClass)
+      .sort((a, b) => a.bestEt - b.bestEt)
+      .slice(0, limit);
+  },
+
+  // Test helper only
+  async _reset() {
+    players.clear(); cars.clear(); byUsername.clear(); races.length = 0;
+  },
+};
