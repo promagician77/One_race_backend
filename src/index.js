@@ -3,13 +3,19 @@
 import express from 'express';
 import cors from 'cors';
 
-import { repo } from './services/repo.js';
+import { repo, repoKind } from './services/repo.js';
 import {
   carModels, parts, neighborhoods, STARTING_CASH, getCarModel,
 } from './services/catalog.js';
 import {
-  hashPassword, verifyPassword, signToken, publicPlayer,
-  validateCredentials, authMiddleware,
+  hashPassword,
+  verifyPassword,
+  signToken,
+  publicPlayer,
+  validateCredentials,
+  authMiddleware,
+  registerAccount,
+  authenticate,
 } from './services/auth.js';
 import {
   buyCar, sellCar, installPart, removePart, tuneCar, statsFor,
@@ -49,33 +55,17 @@ app.get('/catalog/tree', (_req, res) =>
 // ─────────────────────────────────────────────────────────────
 
 app.post('/auth/register', r(async (req, res) => {
-  const { username, password } = req.body ?? {};
-  validateCredentials(username, password);
-
-  if (await repo.findPlayerByUsername(username))
-    throw fail('USERNAME_TAKEN', 'That name is taken. Try another.');
-
-  const player = await repo.createPlayer({
-    username,
-    passwordHash: await hashPassword(password),
-    cash: STARTING_CASH,
+  const { username, password, email } = req.body ?? {};
+  const { player, token } = await registerAccount({
+    username, password, email, startingCash: STARTING_CASH,
   });
-
-  res.json({ token: signToken(player), player: publicPlayer(player) });
+  res.json({ token, player: publicPlayer(player) });
 }));
 
 app.post('/auth/login', r(async (req, res) => {
   const { username, password } = req.body ?? {};
-  if (!username || !password)
-    throw fail('VALIDATION_FAILED', 'Enter a username and password.');
-
-  const player = await repo.findPlayerByUsername(username);
-  // Same message either way so the endpoint cannot be used to enumerate names.
-  if (!player || !(await verifyPassword(password, player.passwordHash)))
-    throw fail('UNAUTHORIZED', 'That username or password is incorrect.');
-
-  await repo.updatePlayer(player.id, { lastSeenAt: new Date().toISOString() });
-  res.json({ token: signToken(player), player: publicPlayer(player) });
+  const { player, token } = await authenticate({ username, password });
+  res.json({ token, player: publicPlayer(player) });
 }));
 
 app.get('/auth/me', authMiddleware, r(async (req, res) => {
@@ -181,6 +171,7 @@ const PORT = process.env.PORT || 3000;
 if (process.env.NODE_ENV !== 'test') {
   app.listen(PORT, () => {
     console.log(`[api] contract v1.0 on http://localhost:${PORT}`);
+    console.log(`[api] storage: ${repoKind}`);
     console.log(`[api] ${carModels.length} cars, ${parts.length} parts, ${neighborhoods.length} neighborhoods`);
   });
 }
