@@ -42,10 +42,13 @@ export const repoSupabase = {
   },
 
   async findPlayerByUsername(username) {
-    // Case-insensitive to match the unique index on lower(username).
+    // Case-insensitive to match the unique index on lower(username). The
+    // pattern characters are escaped: "_" is a legal username character and
+    // an ILIKE single-char wildcard — unescaped, user "a_c" matches "abc".
+    const literal = String(username).replace(/([\\%_])/g, '\\$1');
     return unwrap(
       await supabase.from('players').select('*')
-        .ilike('username', String(username)).maybeSingle(),
+        .ilike('username', literal).maybeSingle(),
       'findPlayerByUsername'
     );
   },
@@ -67,6 +70,25 @@ export const repoSupabase = {
       await supabase.from('players').update(patch).eq('id', id).select().maybeSingle(),
       'updatePlayer'
     );
+  },
+
+  async adjustCash(id, delta) {
+    // Compare-and-swap so two concurrent purchases cannot both spend the
+    // same dollar: the update only lands if the balance is still what we
+    // read, and a miss means someone else moved it first — re-read, retry.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const player = await this.findPlayer(id);
+      if (!player) return null;
+      const next = player.cash + delta;
+      if (next < 0) return null;
+      const row = unwrap(
+        await supabase.from('players').update({ cash: next })
+          .eq('id', id).eq('cash', player.cash).select().maybeSingle(),
+        'adjustCash'
+      );
+      if (row) return row;
+    }
+    throw dbFail({ message: 'balance contention', code: 'CAS_RETRY' }, 'adjustCash');
   },
 
   async createCar(car) {
@@ -93,9 +115,21 @@ export const repoSupabase = {
   },
 
   async deleteCar(id) {
-    const { error } = await supabase.from('cars').delete().eq('id', id);
+    // Report whether a row actually went: two concurrent sells of one car
+    // must not both think they deleted it — the refund keys off this.
+    const { data, error } = await supabase.from('cars').delete().eq('id', id).select('id');
     if (error) throw dbFail(error, 'deleteCar');
-    return true;
+    return (data ?? []).length > 0;
+  },
+
+  // See repoMemory.updateCarIf: compare-and-set on the guarded fields, null
+  // when the row moved on since the caller read it.
+  async updateCarIf(id, patch, guard) {
+    let q = supabase.from('cars').update(patch).eq('id', id);
+    for (const [k, v] of Object.entries(guard)) {
+      q = v === null ? q.is(k, null) : q.eq(k, v);
+    }
+    return unwrap(await q.select().maybeSingle(), 'updateCarIf');
   },
 
   async garageOf(ownerId) {

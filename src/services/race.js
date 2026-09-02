@@ -15,9 +15,13 @@ export const TREE_AMBERS = 3;
 export const greenDelayMs = () => TREE_INTERVAL_MS * TREE_AMBERS;
 
 export async function runPractice(playerId, carId, input) {
+  const player = await repo.findPlayer(playerId);
+  if (!player) throw fail('UNAUTHORIZED', 'Sign in to continue.');
   const car = await repo.findCar(carId);
   if (!car || car.ownerId !== playerId) throw fail('NOT_FOUND', 'Car not found.');
   if (car.impounded) throw fail('CAR_DAMAGED', 'This car is impounded.');
+  if (car.engineHealth <= 0)
+    throw fail('CAR_DAMAGED', 'The engine is blown. Rebuild it before racing.');
 
   validateInput(input);
 
@@ -33,8 +37,18 @@ export async function runPractice(playerId, carId, input) {
 
   await applyOutcome(car, spec, lane);
 
+  // Practice passes count: they land in the race log and on the odometer.
+  const race = await repo.recordRace({
+    mode: 'PRACTICE',
+    player1Id: playerId,
+    car1Id: carId,
+    rt1: lane.rt, et1: lane.et, ts1: lane.ts, ft1: lane.sixtyFt,
+    red1: lane.redLight,
+  });
+  await repo.updatePlayer(playerId, { totalRaces: player.totalRaces + 1 });
+
   return {
-    raceId: null,
+    raceId: race?.id ?? null,
     mode: 'PRACTICE',
     lanes: [lane],
     winnerId: null,
@@ -95,6 +109,16 @@ function validateInput(input) {
       throw fail('VALIDATION_FAILED', `${key} must be a list.`);
     if (input[key].length > 240)
       throw fail('VALIDATION_FAILED', `Too many ${key}.`);
+    // Element-level checks: a NaN time or value would otherwise propagate
+    // through the integrator and void the pass while still charging wear.
+    for (const e of input[key]) {
+      if (!e || typeof e !== 'object' ||
+          !Number.isFinite(e.t) || e.t < 0 || e.t > 60)
+        throw fail('VALIDATION_FAILED', `${key} entries need a time in seconds.`);
+      if (key === 'throttleEvents' &&
+          (!Number.isFinite(e.value) || e.value < 0 || e.value > 1))
+        throw fail('VALIDATION_FAILED', 'Throttle values must be between 0 and 1.');
+    }
   }
 }
 

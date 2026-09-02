@@ -176,11 +176,23 @@ section('Tune settings matter');
 
   check('12.5 AFR beats stoichiometric', power.r.et < stoich.r.et,
     `${power.r.et} vs ${stoich.r.et}`);
-  check('lean is slower than power AFR', lean.r.et > power.r.et);
-  check('rich (11.0) makes more power than lean (14.0)',
-    afrMultiplier(11.0) > afrMultiplier(14.0),
-    `${afrMultiplier(11.0).toFixed(3)} vs ${afrMultiplier(14.0).toFixed(3)}`);
+  check('deep lean is slower than power AFR', lean.r.et > power.r.et);
   check('running rich is slower than power AFR', rich.r.et > power.r.et);
+
+  // The lean gamble: past 12.5 the mixture keeps MAKING power up to ~13.6 —
+  // but the risk model charges for every step past 13.0. Power and danger
+  // rise together, then power falls off a cliff.
+  check('mild lean (13.4) out-powers the safe peak (12.5)',
+    afrMultiplier(13.4) > afrMultiplier(12.5),
+    `${afrMultiplier(13.4).toFixed(3)} vs ${afrMultiplier(12.5).toFixed(3)}`);
+  const safePeak = computeRisk({ stress: 1.0, boostPsi: 0, compression: 9.5, afr: 12.5, syncRatio: 1.0 });
+  const mildLean = computeRisk({ stress: 1.0, boostPsi: 0, compression: 9.5, afr: 13.4, syncRatio: 1.0 });
+  check('that extra lean power is never free',
+    mildLean.riskLevel > safePeak.riskLevel,
+    `${mildLean.riskLevel} vs ${safePeak.riskLevel}`);
+  check('past the edge, lean power collapses below rich',
+    afrMultiplier(16.0) < afrMultiplier(11.0),
+    `${afrMultiplier(16.0).toFixed(3)} vs ${afrMultiplier(11.0).toFixed(3)}`);
 
   const lowComp  = run('cm_coupe_import', ['pt_intake_t2','pt_exh_t2'], { compression: 8.5 });
   const highComp = run('cm_coupe_import', ['pt_intake_t2','pt_exh_t2'], { compression: 12.0 });
@@ -289,6 +301,51 @@ section('Edge cases');
   })();
   check('lifting mid-run slows the car', lifted.et > full.r.et,
     `${lifted.et} vs ${full.r.et}`);
+}
+
+// ─────────────────────────────────────────────────────────────
+section('Condition: wear and engine health');
+
+{
+  const m = car('cm_coupe_import');
+  const t = tuneFor(m, { afr: 12.5 });
+
+  const fresh = computeCarSpec(m, [], t);
+  const tired = computeCarSpec(m, [], t, { engineHealth: 100, stressAccum: 90 });
+  const hurt  = computeCarSpec(m, [], t, { engineHealth: 50, stressAccum: 0 });
+
+  check('accumulated stress raises risk on the same tune',
+    tired.risk.riskLevel > fresh.risk.riskLevel,
+    `${tired.risk.riskLevel} vs ${fresh.risk.riskLevel}`);
+  check('a tired engine rolls worse damage odds',
+    tired.risk.damageChancePerPass >= fresh.risk.damageChancePerPass);
+  check('a hurt engine is down on power',
+    hurt.peakHp < fresh.peakHp,
+    `${hurt.peakHp} vs ${fresh.peakHp}`);
+  check('no condition given means a fresh engine',
+    fresh.peakHp === computeCarSpec(m, [], t, {}).peakHp);
+
+  const freshPass = simulatePass(fresh, t, {}, { captureTrace: false });
+  const hurtPass  = simulatePass(hurt, t, {}, { captureTrace: false });
+  check('a hurt engine runs a slower quarter', hurtPass.et > freshPass.et,
+    `${hurtPass.et} vs ${freshPass.et}`);
+}
+
+// ─────────────────────────────────────────────────────────────
+section('Headless pass figures');
+
+{
+  const { r } = run('cm_coupe_import', ['pt_intake_t2', 'pt_exh_t2'], { afr: 12.5 });
+  check('pass reports a top speed', r.topSpeedMph > 60, String(r.topSpeedMph));
+  check('top speed is at least the trap speed', r.topSpeedMph >= r.ts,
+    `${r.topSpeedMph} vs ${r.ts}`);
+  check('0-100 km/h lands in a sane window',
+    r.zeroToHundredKmh > 1.5 && r.zeroToHundredKmh < 20, String(r.zeroToHundredKmh));
+
+  const better = run('cm_coupe_import', ['pt_intake_t2', 'pt_exh_t2', 'pt_tires_t2'], { afr: 12.5 });
+  check('a gripper car reaches 100 km/h no later',
+    better.r.zeroToHundredKmh <= r.zeroToHundredKmh,
+    `${better.r.zeroToHundredKmh} vs ${r.zeroToHundredKmh}`);
 }
 
 // ─────────────────────────────────────────────────────────────

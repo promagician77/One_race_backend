@@ -53,8 +53,12 @@ const BASE_TIRE_RADIUS = 1.05;
 /**
  * Roll a car's installed parts into a single spec the simulator can use.
  * This is also what the dyno and the stats endpoint call.
+ *
+ * `condition` is the car's physical state: engineHealth scales power down
+ * (a hurt engine is down on compression and up on blow-by), and stressAccum
+ * feeds the risk model so a tired engine fails sooner.
  */
-export function computeCarSpec(model, installedParts, tune) {
+export function computeCarSpec(model, installedParts, tune, condition = {}) {
   let hp = model.baseHp;
   let torque = model.baseTorque;
   let weight = model.baseWeight;
@@ -126,7 +130,11 @@ export function computeCarSpec(model, installedParts, tune) {
   const afrMult = afrMultiplier(tune.afr);
   const compMult = compressionMultiplier(tune.compression);
 
-  const totalMult = flow.syncMultiplier * afrMult * compMult;
+  const engineHealth = clamp(condition.engineHealth ?? 100, 0, 100);
+  const wear = clamp(condition.stressAccum ?? 0, 0, 100);
+  const healthMult = 1 - (100 - engineHealth) * 0.003;
+
+  const totalMult = flow.syncMultiplier * afrMult * compMult * healthMult;
 
   const risk = computeRisk({
     stress,
@@ -134,6 +142,7 @@ export function computeCarSpec(model, installedParts, tune) {
     compression: tune.compression,
     afr: tune.afr,
     syncRatio: flow.ratio,
+    wear,
   });
 
   return {
@@ -151,7 +160,13 @@ export function computeCarSpec(model, installedParts, tune) {
     boostPsi,
     nitrousHp,
     nitrousDuration,
-    multipliers: { sync: flow.syncMultiplier, afr: afrMult, compression: compMult },
+    engineHealth,
+    multipliers: {
+      sync: flow.syncMultiplier,
+      afr: afrMult,
+      compression: compMult,
+      health: round3(healthMult),
+    },
     flow,
     risk,
   };
@@ -204,18 +219,23 @@ export function computeFlowSync(model, { intakeFlow, exhaustFlow, turboFlow, eng
 }
 
 /**
- * Air-fuel ratio. Peak power sits rich of stoichiometric, around 12.5:1.
- * Too lean makes power briefly then melts pistons (see risk). Too rich
- * just wastes fuel and washes the bore.
+ * Air-fuel ratio. 12.5:1 is the safe power peak, but power keeps building
+ * as the mixture leans past it — a hotter, faster burn — right up to about
+ * 13.6, and only then falls off a cliff. The risk model starts charging at
+ * 13.0, so the last few percent of power are never free. Rich just wastes
+ * fuel and washes the bore: slower, but harmless.
  */
 export function afrMultiplier(afr) {
-  const PEAK = 12.5;
-  const delta = Math.abs(afr - PEAK);
-  // Below 12.5 is rich, above is lean. Rich costs a little power and is
-  // otherwise harmless; lean makes power right up until it doesn't, so the
-  // curve falls away faster on that side.
-  const penalty = afr > PEAK ? delta * 0.045 : delta * 0.030;
-  return Math.max(0.75, 1.0 - penalty);
+  const SAFE_PEAK = 12.5;
+  const LEAN_EDGE = 13.6;
+  if (afr <= SAFE_PEAK) {
+    return Math.max(0.75, 1.0 - (SAFE_PEAK - afr) * 0.030);
+  }
+  if (afr <= LEAN_EDGE) {
+    return 1.0 + (afr - SAFE_PEAK) * 0.028;
+  }
+  const atEdge = 1.0 + (LEAN_EDGE - SAFE_PEAK) * 0.028;
+  return Math.max(0.70, atEdge - (afr - LEAN_EDGE) * 0.075);
 }
 
 /**
@@ -230,9 +250,15 @@ export function compressionMultiplier(compression) {
 
 /**
  * How close the tune is to letting go. Drives the damage roll after a pass.
+ * `wear` is the car's accumulated stress (0-100): every hard pass leaves a
+ * little behind, and a tired engine lets go under a tune a fresh one shrugs
+ * off. Rebuilding resets it.
  */
-export function computeRisk({ stress, boostPsi, compression, afr, syncRatio }) {
+export function computeRisk({ stress, boostPsi, compression, afr, syncRatio, wear = 0 }) {
   let risk = 0;
+
+  // Accumulated fatigue from previous passes
+  risk += Math.max(0, Math.min(100, wear)) * 0.2;
 
   // Parts that inherently stress the engine
   risk += (stress - 1.0) * 45;
@@ -341,6 +367,8 @@ export function simulatePass(spec, tune, inputs = {}, opts = {}) {
   const splits = {};
   const trace = [];
   let peakWheelspin = 0;
+  let peakVelocity = 0;
+  let to100Kmh = null;                                // 100 km/h = 91.134 ft/s
 
   const shiftEvents = (inputs.shiftEvents || []).slice().sort((a, b) => a.t - b.t);
   let nextShiftIdx = 0;
@@ -424,8 +452,13 @@ export function simulatePass(spec, tune, inputs = {}, opts = {}) {
     distance += velocity * DT;
     t += DT;
 
-    // Shifting
-    if (!shifting && gear < spec.gearCount) {
+    peakVelocity = Math.max(peakVelocity, velocity);
+    if (to100Kmh === null && velocity >= 91.134) to100Kmh = round3(t);
+
+    // Shifting. Checked against the clock, not the stale flag read at the
+    // top of the tick — t has advanced since, and the stale flag shaved a
+    // tick off every declared shift delay.
+    if (t >= shiftUntil && gear < spec.gearCount) {
       let shouldShift = false;
       if (autoShift) {
         const target = tune.shiftPoints[gear - 1] ?? spec.redline * 0.92;
@@ -472,6 +505,8 @@ export function simulatePass(spec, tune, inputs = {}, opts = {}) {
     threeThirty: splits[330] ?? null,
     sixSixty: splits[660] ?? null,
     thousand: splits[1000] ?? null,
+    topSpeedMph: round1(fpsToMph(peakVelocity)),
+    zeroToHundredKmh: to100Kmh,
     peakWheelspin: round3(peakWheelspin),
     trace: captureTrace ? trace : [],
   };

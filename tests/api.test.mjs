@@ -282,6 +282,201 @@ section('Racing');
 }
 
 // ─────────────────────────────────────────────────────────────
+section('Track B: wallet integrity and engine condition');
+{
+  const { repo } = await import('../src/services/repo.js');
+  const partsCat = (await GET('/catalog/parts')).body;
+  const priceOf = (id) => partsCat.find((p) => p.id === id).price;
+  const t1 = priceOf('pt_intake_t1');
+  const t2 = priceOf('pt_intake_t2');
+
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+
+    let res = await POST(`/car/${id}/part/install`, { partId: 'pt_intake_t1' });
+    check('t1 intake fits the scratch car', res.status === 200);
+    const afterFirst = res.body.cash;
+
+    res = await POST(`/car/${id}/part/install`, { partId: 'pt_intake_t1' });
+    check('installing the fitted part again is rejected',
+      res.body.error?.code === 'VALIDATION_FAILED', JSON.stringify(res.body.error));
+    let me = await GET('/auth/me');
+    check('the rejected double-install charged nothing',
+      me.body.player.cash === afterFirst, `${me.body.player.cash} vs ${afterFirst}`);
+
+    res = await POST(`/car/${id}/part/preview`, { partId: 'pt_intake_t2' });
+    check('preview prices the swap net of trade-in',
+      res.body.tradeIn === Math.floor(t1 * 0.40) && res.body.netPrice === t2 - Math.floor(t1 * 0.40),
+      JSON.stringify({ tradeIn: res.body.tradeIn, netPrice: res.body.netPrice }));
+
+    res = await POST(`/car/${id}/part/install`, { partId: 'pt_intake_t2' });
+    check('upgrading an occupied slot installs', res.status === 200,
+      JSON.stringify(res.body.error));
+    const expected = afterFirst - t2 + Math.floor(t1 * 0.40);
+    check('the replaced part trades in at 40%', res.body.cash === expected,
+      `${res.body.cash} vs ${expected}`);
+  });
+
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+
+    const green = Date.now();
+    const input = { greenAt: green, launchAt: green + 300 };
+    await POST('/race/practice', { carId: id, input });
+
+    let stats = await GET(`/car/${id}/stats`);
+    check('a pass leaves wear behind', stats.body.stressAccum > 0, String(stats.body.stressAccum));
+    check('stats expose top speed', stats.body.topSpeedMph > 40, String(stats.body.topSpeedMph));
+    check('stats expose 0-100 km/h', stats.body.zeroToHundredKmh > 0, String(stats.body.zeroToHundredKmh));
+    const healthyHp = stats.body.peakHp;
+
+    // No HTTP path blows an engine on demand, so reach into the repo.
+    await repo.updateCar(id, { engineHealth: 0 });
+    const me = await GET('/auth/me');
+    await repo.updatePlayer(me.body.player.id, { cash: 10000 });
+
+    let res = await POST('/race/practice', { carId: id, input });
+    check('a blown engine cannot race',
+      res.body.error?.code === 'CAR_DAMAGED', JSON.stringify(res.body.error));
+
+    stats = await GET(`/car/${id}/stats`);
+    check('a blown engine is well down on power', stats.body.peakHp < healthyHp,
+      `${stats.body.peakHp} vs ${healthyHp}`);
+
+    res = await POST(`/car/${id}/repair`);
+    check('a rebuild is priced by lost health',
+      res.status === 200 && res.body.cost === 4500, JSON.stringify(res.body));
+
+    stats = await GET(`/car/${id}/stats`);
+    check('a rebuild restores health and clears wear',
+      stats.body.engineHealth === 100 && stats.body.stressAccum === 0,
+      JSON.stringify({ h: stats.body.engineHealth, w: stats.body.stressAccum }));
+
+    res = await POST('/race/practice', { carId: id, input });
+    check('a rebuilt engine races again', res.status === 200, JSON.stringify(res.body?.error));
+  });
+
+  // A gearbox adopts its ratios only on factory gearing — a tuned set is
+  // the player's work and survives the purchase.
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+    const gears = buy.body.car.gearRatios.length;
+    const mine = [3.0, 2.0, 1.4, 1.1, 0.9, 0.8].slice(0, gears);
+    await POST(`/car/${id}/tune`, { tune: { gearRatios: mine } });
+    const fit = await POST(`/car/${id}/part/install`, { partId: 'pt_trans_t2' });
+    check('a gearbox never wipes a tuned gear set',
+      fit.status === 200 && Math.abs(fit.body.car.gearRatios[0] - 3.0) < 1e-6,
+      JSON.stringify(fit.body.car?.gearRatios));
+  });
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+    const stock0 = buy.body.car.gearRatios[0];
+    const fit = await POST(`/car/${id}/part/install`, { partId: 'pt_trans_t2' });
+    check('on factory gearing the gearbox brings its own ratios',
+      fit.status === 200 && fit.body.car.gearRatios[0] !== stock0,
+      `${stock0} -> ${fit.body.car?.gearRatios?.[0]}`);
+  });
+
+  // QA regression pins.
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+
+    // A category walked off the prototype chain must not become a column.
+    let res = await POST(`/car/${id}/part/remove`, { category: 'constructor' });
+    check('prototype keys are not part categories',
+      res.body.error?.code === 'VALIDATION_FAILED', JSON.stringify(res.body));
+
+    // The transmission preview simulates the gearing the install applies.
+    const pv = await POST(`/car/${id}/part/preview`, { partId: 'pt_trans_t2' });
+    const fit = await POST(`/car/${id}/part/install`, { partId: 'pt_trans_t2' });
+    check('the transmission preview matches the install it previews',
+      pv.status === 200 && fit.status === 200 &&
+        pv.body.after.peakHp === fit.body.stats.peakHp &&
+        Math.abs((pv.body.after.simEt ?? 0) - (fit.body.stats.simEt ?? 1)) < 0.02,
+      `preview ${pv.body.after?.simEt} vs installed ${fit.body.stats?.simEt}`);
+
+    // Removing the box takes its untouched gearing with it.
+    const offRes = await POST(`/car/${id}/part/remove`, { category: 'TRANS' });
+    check('removing a gearbox restores factory gearing',
+      Math.abs(offRes.body.car.gearRatios[0] - 3.30) < 1e-6 &&
+        Math.abs(offRes.body.car.finalDrive - 4.10) < 1e-6,
+      JSON.stringify({ g: offRes.body.car?.gearRatios?.[0], fd: offRes.body.car?.finalDrive }));
+
+    // A nitrous kit arms itself rather than sitting at the 0 "off" sentinel.
+    // (Kits are sold from Northridge up, so move there first.)
+    await repo.updatePlayer((await GET('/auth/me')).body.player.id, { cash: 20000 });
+    await POST('/player/move', { neighborhood: 'NORTHRIDGE' });
+    const kit = await POST(`/car/${id}/part/install`, { partId: 'pt_nos_t1' });
+    check('a fresh nitrous kit arms at half-track',
+      kit.status === 200 && kit.body.car.nitrousPoint === 660,
+      String(kit.body.car?.nitrousPoint));
+
+    // Malformed race inputs are refused, not simulated into NaN.
+    const green = Date.now();
+    res = await POST('/race/practice', {
+      carId: id,
+      input: { greenAt: green, launchAt: green + 300, throttleEvents: [{ t: 0 }] },
+    });
+    check('a throttle event without a value is refused',
+      res.body.error?.code === 'VALIDATION_FAILED', JSON.stringify(res.body));
+
+    // A practice pass reaches the race log and the odometer.
+    res = await POST('/race/practice', {
+      carId: id, input: { greenAt: green, launchAt: green + 300 },
+    });
+    check('a practice pass returns its race id', typeof res.body.raceId === 'string',
+      String(res.body.raceId));
+    const races = await GET('/player/races');
+    check('the pass lands in the race history', races.body.length === 1,
+      String(races.body?.length));
+    const me = await GET('/auth/me');
+    check('the odometer ticks', me.body.player.totalRaces === 1,
+      String(me.body.player.totalRaces));
+  });
+
+  // A move response is a public player — never the raw row.
+  await asFreshPlayer(async () => {
+    const moved = await POST('/player/move', { neighborhood: 'NORTHRIDGE' });
+    check('a move never leaks the password hash',
+      moved.status === 200 && moved.body.player.passwordHash === undefined,
+      Object.keys(moved.body.player ?? {}).join(','));
+  });
+
+  // Leaderboard params are clamped, not forwarded raw.
+  {
+    const res = await GET('/leaderboard?limit=-5&class[]=A&class[]=B');
+    check('hostile leaderboard params are survivable', res.status === 200,
+      String(res.status));
+  }
+
+  // Repo contract pins for the concurrency guards: a delete reports whether
+  // a row actually went, and a guarded update refuses when the guard is stale.
+  await asFreshPlayer(async () => {
+    const buy = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id = buy.body.car.id;
+    check('deleting a car reports success', (await repo.deleteCar(id)) === true);
+    check('deleting it again reports nothing to delete', (await repo.deleteCar(id)) === false);
+
+    const buy2 = await POST('/player/car/buy', { modelId: 'cm_hatch_kei' });
+    const id2 = buy2.body.car.id;
+    const hit = await repo.updateCarIf(id2, { nickname: 'X' }, { intakeId: null });
+    check('a guarded update lands while the guard holds', hit !== null && hit.nickname === 'X');
+    const miss = await repo.updateCarIf(id2, { nickname: 'Y' }, { intakeId: 'pt_intake_t1' });
+    check('a stale guard refuses the write', miss === null);
+  });
+
+  const dyno = await POST(`/car/${carId}/dyno`);
+  check('dyno returns a headless run', dyno.body.run?.et > 0, JSON.stringify(dyno.body.run));
+  check('dyno run carries top speed and 0-100',
+    dyno.body.run?.topSpeedMph > 0 && dyno.body.run?.zeroToHundredKmh > 0);
+}
+
+// ─────────────────────────────────────────────────────────────
 section('Neighborhoods and impound');
 {
   let res = await POST('/player/move', { neighborhood: 'DOWNTOWN' });
@@ -323,6 +518,9 @@ section('Neighborhoods and impound');
       check('impounded car cannot race', raced.body.error?.code === 'CAR_DAMAGED');
 
       const freed = await POST('/player/impound/release', { carId: impounded.id });
+      check('release hands back the freed car',
+        freed.status !== 200 || freed.body.car?.impounded === false,
+        JSON.stringify(freed.body?.car ?? freed.body?.error));
       check('cannot release with no space at home',
         freed.body.error?.code === 'NO_PARKING_SPACE', JSON.stringify(freed.body.error));
     }

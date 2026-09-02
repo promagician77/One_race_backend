@@ -126,6 +126,11 @@ export async function registerAccount({ username, password, email, startingCash 
 // ─────────────────────────────────────────────────────────────
 
 export async function authenticate({ username, password }) {
+  // The register path enforces this charset; enforce it here too so raw
+  // pattern characters never reach the case-insensitive lookup.
+  if (typeof username !== 'string' || !/^[A-Za-z0-9_]+$/.test(username))
+    throw fail('UNAUTHORIZED', 'Wrong racer name or password.');
+
   if (!username || !password)
     throw fail('VALIDATION_FAILED', 'Enter a username and password.');
 
@@ -161,9 +166,17 @@ export async function authenticate({ username, password }) {
 
 /** Resolve a bearer token to a player id, or throw. */
 export async function playerIdFromToken(token) {
+  const requireSub = (payload) => {
+    // Supabase's anon/service keys are JWTs signed with the same project
+    // secret but carry no subject. "Signed" is not "is a player".
+    if (!payload || typeof payload.sub !== 'string' || payload.sub === '')
+      throw fail('UNAUTHORIZED', 'Your session expired. Sign in again.');
+    return payload.sub;
+  };
+
   if (!supabaseEnabled) {
     try {
-      return jwt.verify(token, SECRET).sub;
+      return requireSub(jwt.verify(token, SECRET));
     } catch {
       throw fail('UNAUTHORIZED', 'Your session expired. Sign in again.');
     }
@@ -173,7 +186,7 @@ export async function playerIdFromToken(token) {
   // otherwise every authenticated request costs a round trip to Supabase.
   if (SUPABASE_JWT_SECRET) {
     try {
-      return jwt.verify(token, SUPABASE_JWT_SECRET).sub;
+      return requireSub(jwt.verify(token, SUPABASE_JWT_SECRET));
     } catch {
       throw fail('UNAUTHORIZED', 'Your session expired. Sign in again.');
     }

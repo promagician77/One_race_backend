@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node --env-file-if-exists=.env src/index.js",
-    "dev": "node --watch --env-file-if-exists=.env src/index.js",
+    "start": "node init && node --env-file-if-exists=.env src/index.js",
+    "dev": "node init && node --watch --env-file-if-exists=.env src/index.js",
     "mock": "node mock/server.js",
     "test": "node tests/physics.test.mjs && node tests/api.test.mjs"
   },

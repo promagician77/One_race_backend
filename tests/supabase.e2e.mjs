@@ -99,6 +99,20 @@ check('the pass reaches the leaderboard',
   board.ok && board.body.some((r) => r.playerId === playerId),
   JSON.stringify(board.body).slice(0, 160));
 
+// ── concurrency-guard contracts, on the real backend ─────────
+// These are the semantics the money flows rely on; PostgREST is where they
+// could silently differ from the in-memory repo.
+const { repoSupabase } = await import('../src/services/repoSupabase.js');
+const hit = await repoSupabase.updateCarIf(carId, { nickname: 'GUARDED' }, { intakeId: null });
+check('a guarded update lands while the guard holds',
+  hit !== null && hit.nickname === 'GUARDED', JSON.stringify(hit)?.slice(0, 120));
+const miss = await repoSupabase.updateCarIf(carId, { nickname: 'NOPE' }, { intakeId: 'pt_intake_t1' });
+check('a stale guard refuses the write', miss === null, JSON.stringify(miss)?.slice(0, 120));
+const goneFirst = await repoSupabase.deleteCar(carId);
+const goneAgain = await repoSupabase.deleteCar(carId);
+check('deleting a car reports success exactly once',
+  goneFirst === true && goneAgain === false, `${goneFirst} / ${goneAgain}`);
+
 // ── cleanup ──────────────────────────────────────────────────
 const { supabase } = await import('../src/services/supabase.js');
 await supabase.from('races').delete().eq('player1Id', playerId);

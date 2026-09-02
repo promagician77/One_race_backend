@@ -52,6 +52,17 @@ export const repoMemory = {
     return clone(p);
   },
 
+  // Atomic wallet move. Returns the updated player, or null when the balance
+  // would go negative — the caller decides what error that is.
+  async adjustCash(id, delta) {
+    const p = players.get(id);
+    if (!p) return null;
+    const next = p.cash + delta;
+    if (next < 0) return null;
+    p.cash = next;
+    return clone(p);
+  },
+
   async createCar(car) {
     const c = { ...car, id: randomUUID(), createdAt: new Date().toISOString() };
     cars.set(c.id, c);
@@ -71,6 +82,19 @@ export const repoMemory = {
 
   async deleteCar(id) {
     return cars.delete(id);
+  },
+
+  // Guarded write: applies the patch only while the guarded fields still hold
+  // the values the caller based its decision on. A null return means the car
+  // changed underneath — the caller unwinds whatever it already did.
+  async updateCarIf(id, patch, guard) {
+    const c = cars.get(id);
+    if (!c) return null;
+    for (const [k, v] of Object.entries(guard)) {
+      if ((c[k] ?? null) !== v) return null;
+    }
+    Object.assign(c, patch);
+    return clone(c);
   },
 
   async garageOf(ownerId) {
